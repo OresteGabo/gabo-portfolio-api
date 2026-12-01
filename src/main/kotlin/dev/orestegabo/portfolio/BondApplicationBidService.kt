@@ -16,7 +16,7 @@ internal fun applicationBidTerms(text: String, expected: Record): Record? = runC
     }
     val title=Regex("T\\s*-?\\s*Bond\\s*n[°ºo.]*\\s*:\\s*([^\\r\\n]{1,100}?)\\s+DATED\\s+",RegexOption.IGNORE_CASE).find(text)?.groupValues?.get(1)?.trim() ?: error("Missing identity")
     val tenor=Regex("Tenor\\s*:\\s*(\\d{1,2})\\s*years?",RegexOption.IGNORE_CASE).find(text)?.groupValues?.get(1)?.toInt() ?: error("Missing tenor")
-    val issuance=dateField("Issuance date");val settlement=dateField("Settlement date");val maturity=dateField("(?:Redemption|Maturity) date")
+    val issuance=dateField("(?:Issuance|Reopen) date");val settlement=dateField("Settlement date");val maturity=dateField("(?:Redemption|Maturity) date")
     require(issuance==expected.text("issuanceDate") && settlement==expected.text("settlementDate") && maturity==expected.text("maturityDate") && tenor==expected.number("tenorYears").toInt())
     mapOf("bondName" to title,"tenorYears" to tenor,"issuanceDate" to issuance,"settlementDate" to settlement,"maturityDate" to maturity)
 }.getOrNull()

@@ -42,12 +42,12 @@ class BondApplicationForms(private val db: JdbcTemplate, private val json: JsonC
                 applicationBidTerms(output.text.toString(),metadata["applicationForm"].record())
             }
         }.getOrNull()
-        return metadata+mapOf("_bidParseVersion" to 1)+ (terms?.let { mapOf("bidTerms" to it) } ?: emptyMap())
+        return metadata+mapOf("_bidParseVersion" to 2)+ (terms?.let { mapOf("bidTerms" to it) } ?: emptyMap())
     }
     @Synchronized private fun prepareLegacyForms() {
-        db.queryForList("SELECT id::text,metadata,content FROM bond_application_forms WHERE NOT jsonb_exists(metadata,'_bidParseVersion')").forEach { row ->
+        db.queryForList("SELECT id::text,metadata,content FROM bond_application_forms WHERE (NOT jsonb_exists(metadata,'_bidParseVersion') OR metadata->>'_bidParseVersion'='1')").forEach { row ->
             val enriched=extractMetadata(json.read(row["metadata"].toString()),Base64.getDecoder().decode(row.text("content")))
-            db.update("UPDATE bond_application_forms SET metadata=?::jsonb WHERE id=?::uuid AND NOT jsonb_exists(metadata,'_bidParseVersion')",json.write(enriched),row["id"])
+            db.update("UPDATE bond_application_forms SET metadata=?::jsonb WHERE id=?::uuid AND (NOT jsonb_exists(metadata,'_bidParseVersion') OR metadata->>'_bidParseVersion'='1')",json.write(enriched),row["id"])
         }
     }
     fun bidForm(id: String): Record? { prepareLegacyForms();return db.query("SELECT metadata FROM bond_application_forms WHERE id::text=?",{r,_->json.read(r.getString(1))},id).singleOrNull() }

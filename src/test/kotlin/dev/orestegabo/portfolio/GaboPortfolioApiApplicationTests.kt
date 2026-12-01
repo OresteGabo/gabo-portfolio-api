@@ -1329,6 +1329,22 @@ class GaboPortfolioApiApplicationTests {
         assertEquals(1,db.queryForObject("SELECT count(*) FROM bond_application_forms",Int::class.java))
     }
 
+    @Test fun `version one reopened forms gain verified terms without replacing the PDF`() {
+        val text=syntheticApplicationText.replace("FXD 6/2026/5YRS","FXD 2/2026/7YRS").replace("5 years","7 years")
+            .replace("11/11/2026","16/12/2026").replace("13/11/2026","18/12/2026").replace("07/11/2031","08/07/2033")
+            .replace("Issuance date","Reopen date")
+        val bytes=syntheticApplicationPdf(text);val id=newId();val encoded=Base64.getEncoder().encodeToString(bytes)
+        val metadata=applicationForms.metadata("2026-12-7y-reopen")+mapOf("_bidParseVersion" to 1)
+        db.update("INSERT INTO bond_application_forms(id,issue_key,sha256,content,metadata) VALUES(?::uuid,?,?,?,?::jsonb)",id,"legacy-reopen","synthetic-hash",encoded,json.write(metadata))
+        val first=applicationForms.documents().single()
+        assertEquals(id,first["id"]);assertEquals("2026-12-16",first["bidTerms"].record().text("issuanceDate"))
+        assertEquals("2033-07-08",first["bidTerms"].record().text("maturityDate"))
+        assertEquals(first,applicationForms.documents().single())
+        assertEquals(encoded,db.queryForObject("SELECT content FROM bond_application_forms WHERE id=?::uuid",String::class.java,id))
+        assertEquals("2",db.queryForObject("SELECT metadata->>'_bidParseVersion' FROM bond_application_forms WHERE id=?::uuid",String::class.java,id))
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM bond_purchases",Int::class.java))
+    }
+
     @Test fun `BNR results enrich a form bid and explicit confirmation retains its form and original amount`() {
         val form=verifiedBidForm();val (owner,_)=user();val retry=newId()
         val saved=formBids.create(owner,form,mapOf("amount" to 1000000,"bidId" to retry),java.time.LocalDate.parse("2026-11-01"))
