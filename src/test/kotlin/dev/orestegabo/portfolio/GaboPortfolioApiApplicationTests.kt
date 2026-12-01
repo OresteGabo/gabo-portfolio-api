@@ -1341,7 +1341,61 @@ class GaboPortfolioApiApplicationTests {
         assertEquals("2033-07-08",first["bidTerms"].record().text("maturityDate"))
         assertEquals(first,applicationForms.documents().single())
         assertEquals(encoded,db.queryForObject("SELECT content FROM bond_application_forms WHERE id=?::uuid",String::class.java,id))
-        assertEquals("2",db.queryForObject("SELECT metadata->>'_bidParseVersion' FROM bond_application_forms WHERE id=?::uuid",String::class.java,id))
+        assertEquals("3",db.queryForObject("SELECT metadata->>'_bidParseVersion' FROM bond_application_forms WHERE id=?::uuid",String::class.java,id))
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM bond_purchases",Int::class.java))
+    }
+
+    @Test fun `old forms refresh settlement data without replacing bytes or recording paid interest`() {
+        val bytes=syntheticApplicationPdf(syntheticApplicationText+"\nAI = FRW 4.865 per FRW 100")
+        val hash=java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val stored=applicationForms.store(applicationForms.metadata("2026-11-5y-new"),hash,bytes)
+        val id=stored.text("documentId");val encoded=Base64.getEncoder().encodeToString(bytes)
+        db.update("UPDATE bond_application_forms SET metadata=(metadata-'bidTerms')||'{\"_bidParseVersion\":2}'::jsonb WHERE id=?::uuid",id)
+        val restored=applicationForms.documents().single()
+        assertEquals(id,restored["id"]);assertEquals(4.865,restored["bidTerms"].record().number("accruedInterestPer100"))
+        val (account,_)=user()
+        val bid=formBids.create(account,id,mapOf("amount" to 1000000,"bidId" to newId()),java.time.LocalDate.parse("2026-11-01"))
+        assertEquals(48650.0,bid["settlementEstimate"].record().number("accruedInterest"))
+        assertEquals(1048650.0,bid["settlementEstimate"].record().number("cashCost"))
+        assertEquals(1000000.0,bid.number("faceValue"));assertEquals(0.0,bid.number("accruedInterestPaid"));assertEquals(1000000.0,bid.number("amountInvested"))
+        val before=db.queryForList("SELECT face_value,accrued_interest_paid,amount_invested,updated_at FROM bond_purchases WHERE id=?::uuid",bid["id"]).single()
+        val (_,invited)=user();val owner=login()
+        assertEquals(401,call("/application-forms/$id/refresh","POST").statusCode())
+        assertEquals(403,call("/application-forms/$id/refresh","POST",cookie=invited).statusCode())
+        val refreshed=call("/application-forms/$id/refresh","POST",cookie=owner)
+        assertEquals(200,refreshed.statusCode(),refreshed.body());assertEquals(id,data(refreshed)["form"].record()["id"])
+        assertEquals(404,call("/application-forms/${newId()}/refresh","POST",cookie=owner).statusCode())
+        assertEquals(before,db.queryForList("SELECT face_value,accrued_interest_paid,amount_invested,updated_at FROM bond_purchases WHERE id=?::uuid",bid["id"]).single())
+        assertEquals(encoded,db.queryForObject("SELECT content FROM bond_application_forms WHERE id=?::uuid",String::class.java,id))
+        assertEquals(hash,db.queryForObject("SELECT sha256 FROM bond_application_forms WHERE id=?::uuid",String::class.java,id))
+        assertEquals(1,db.queryForObject("SELECT count(*) FROM bond_application_forms",Int::class.java))
+    }
+    @Test fun `generic temporary purchases use one exact form and never double count recorded accrued interest`() {
+        val bytes=syntheticApplicationPdf(syntheticApplicationText+"\nAI = FRW 4.865 per FRW 100")
+        val hash=java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val form=applicationForms.store(applicationForms.metadata("2026-11-5y-new"),hash,bytes).text("documentId")
+        val (owner,_)=user()
+        val input=bond()+mapOf("bondName" to "New 5-year bond","isin" to "","settlementDate" to "2026-11-13","maturityDate" to "2031-11-07", "faceValue" to 1000000,"accruedInterestPaid" to 7000)
+        val saved=bidPortfolio.saveBond(owner,input)
+        assertEquals(form,saved["settlementEstimate"].record().text("documentId"))
+        assertEquals(7000.0,saved["settlementEstimate"].record().number("accruedInterest"))
+        assertEquals(1018000.0,saved["settlementEstimate"].record().number("cashCost"))
+        val metadata=db.queryForObject("SELECT metadata::text FROM bond_application_forms WHERE id=?::uuid",String::class.java,form)!!
+        db.update("INSERT INTO bond_application_forms(id,issue_key,sha256,content,metadata) VALUES(?::uuid,?,?,?,?::jsonb)",newId(),"ambiguous-form","different-synthetic-hash",Base64.getEncoder().encodeToString(bytes),metadata)
+        assertFalse(bidPortfolio.bond(owner,saved.text("id"))!!.containsKey("settlementEstimate"))
+        assertEquals(7000.0,db.queryForObject("SELECT accrued_interest_paid FROM bond_purchases WHERE id=?::uuid",java.math.BigDecimal::class.java,saved["id"])!!.toDouble())
+    }
+
+    @Test fun `same file reupload repairs missing metadata without saving another PDF`() {
+        val bytes=syntheticApplicationPdf(syntheticApplicationText+"\nAI = FRW 4.865 per FRW 100")
+        val body=applicationFormBody()+mapOf("content" to Base64.getEncoder().encodeToString(bytes))
+        val owner=login();val first=data(call("/documents","POST",body,owner));val id=first.text("documentId")
+        db.update("UPDATE bond_application_forms SET metadata=(metadata-'bidTerms')||'{\"_bidParseVersion\":3}'::jsonb WHERE id=?::uuid",id)
+        val again=call("/documents","POST",body+mapOf("uploadId" to "e".repeat(32)),owner)
+        assertEquals(200,again.statusCode(),again.body());assertEquals(id,data(again)["documentId"]);assertEquals(true,data(again)["duplicate"])
+        assertEquals(4.865,applicationForms.documents().single()["bidTerms"].record().number("accruedInterestPer100"))
+        assertEquals(Base64.getEncoder().encodeToString(bytes),db.queryForObject("SELECT content FROM bond_application_forms WHERE id=?::uuid",String::class.java,id))
+        assertEquals(1,db.queryForObject("SELECT count(*) FROM bond_application_forms",Int::class.java))
         assertEquals(0,db.queryForObject("SELECT count(*) FROM bond_purchases",Int::class.java))
     }
 

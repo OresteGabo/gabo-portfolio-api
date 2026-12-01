@@ -42,17 +42,35 @@ class BondApplicationForms(private val db: JdbcTemplate, private val json: JsonC
                 applicationBidTerms(output.text.toString(),metadata["applicationForm"].record())
             }
         }.getOrNull()
-        return metadata+mapOf("_bidParseVersion" to 2)+ (terms?.let { mapOf("bidTerms" to it) } ?: emptyMap())
+        return (metadata - "bidTerms")+mapOf("_bidParseVersion" to 3)+ (terms?.let { mapOf("bidTerms" to it) } ?: emptyMap())
+    }
+    /** Reinterpret retained bytes only: IDs, content, hashes and investment records remain unchanged. */
+    private fun refreshStored(id: String, force: Boolean): Record {
+        val row=db.queryForList("SELECT metadata,content FROM bond_application_forms WHERE id::text=?",id).singleOrNull()
+            ?: throw ApiError(404,"Application form not found.")
+        val original=json.read(row["metadata"].toString())
+        if(force || original.number("_bidParseVersion")<3) {
+            val enriched=extractMetadata(original,Base64.getDecoder().decode(row.text("content")))
+            // Avoid overwriting a concurrent refresh with an older snapshot.
+            db.update("UPDATE bond_application_forms SET metadata=?::jsonb WHERE id::text=? AND metadata=?::jsonb",json.write(enriched),id,json.write(original))
+        }
+        return db.query("SELECT metadata FROM bond_application_forms WHERE id::text=?",{r,_->json.read(r.getString(1))},id).single()
     }
     @Synchronized private fun prepareLegacyForms() {
-        db.queryForList("SELECT id::text,metadata,content FROM bond_application_forms WHERE (NOT jsonb_exists(metadata,'_bidParseVersion') OR metadata->>'_bidParseVersion'='1')").forEach { row ->
-            val enriched=extractMetadata(json.read(row["metadata"].toString()),Base64.getDecoder().decode(row.text("content")))
-            db.update("UPDATE bond_application_forms SET metadata=?::jsonb WHERE id=?::uuid AND (NOT jsonb_exists(metadata,'_bidParseVersion') OR metadata->>'_bidParseVersion'='1')",json.write(enriched),row["id"])
+        db.queryForList("SELECT id::text FROM bond_application_forms WHERE NOT jsonb_exists(metadata,'_bidParseVersion') OR metadata->>'_bidParseVersion' IN ('1','2')").forEach {
+            refreshStored(it.text("id"),force=false)
         }
+    }
+    private fun publicDocument(id: String,metadata: Record): Record = metadata.filterKeys { !it.startsWith("_") }+
+        mapOf("id" to id,"downloadUrl" to "/api/bonds/documents/$id")
+
+    fun refresh(id: String): Record {
+        checkApi(uuid(id),"Application form not found.",404)
+        return publicDocument(id,refreshStored(id,force=true))
     }
     fun bidForm(id: String): Record? { prepareLegacyForms();return db.query("SELECT metadata FROM bond_application_forms WHERE id::text=?",{r,_->json.read(r.getString(1))},id).singleOrNull() }
     fun documents(): List<Record> { prepareLegacyForms();return db.query("SELECT id::text,metadata FROM bond_application_forms ORDER BY created_at DESC", { r, _ ->
-        json.read(r.getString(2)).filterKeys { !it.startsWith("_") } + mapOf("id" to r.getString(1), "downloadUrl" to "/api/bonds/documents/${r.getString(1)}")
+        publicDocument(r.getString(1),json.read(r.getString(2)))
     }) }
 
     fun download(id: String): Pair<ByteArray, String>? = db.query("SELECT content,metadata FROM bond_application_forms WHERE id::text=?", { r, _ ->
@@ -65,6 +83,7 @@ class BondApplicationForms(private val db: JdbcTemplate, private val json: JsonC
         val prior=db.queryForList("SELECT id::text,sha256 FROM bond_application_forms WHERE issue_key=?",key).singleOrNull()
         if(prior!=null) {
             checkApi(prior.text("sha256")==hash,"A different application form is already saved for this issuance, or this PDF belongs to another issuance.",409)
+            refreshStored(prior.text("id"),force=true)
             return mapOf("documentId" to prior.text("id"),"duplicate" to true)
         }
         val inserted = db.queryForList("""INSERT INTO bond_application_forms(issue_key,sha256,content,metadata)
@@ -74,6 +93,7 @@ class BondApplicationForms(private val db: JdbcTemplate, private val json: JsonC
         val existing = db.queryForList("SELECT id::text,sha256 FROM bond_application_forms WHERE issue_key=?", key).singleOrNull()
         checkApi(existing != null && existing.text("sha256") == hash,
             "A different application form is already saved for this issuance, or this PDF belongs to another issuance.", 409)
-        return mapOf("documentId" to existing!!.text("id"), "duplicate" to true)
+        refreshStored(existing!!.text("id"),force=true)
+        return mapOf("documentId" to existing.text("id"), "duplicate" to true)
     }
 }

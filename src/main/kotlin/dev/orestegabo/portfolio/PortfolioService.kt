@@ -9,12 +9,13 @@ import java.time.ZoneOffset
 import java.math.BigDecimal
 
 @Service
-class PortfolioService(private val db: JdbcTemplate, private val json: JsonCodec, private val validation: PurchaseValidation,private val pending: PendingIssuanceService,private val instruments: BondInstrumentService,private val documents: DocumentService) {
+class PortfolioService(private val db: JdbcTemplate, private val json: JsonCodec, private val validation: PurchaseValidation,private val pending: PendingIssuanceService,private val instruments: BondInstrumentService,private val documents: DocumentService,private val applicationForms: BondApplicationForms) {
     private val bondFields = listOf("instrumentType","issuer","currency","market","purchaseDate","settlementDate","bondName","isin","tenorYears","faceValue","pricePercent","accruedInterestPaid","feesPaid","amountInvested","couponRate","withholdingTaxRate","maturityDate","firstCouponDate","couponDates","couponFrequency","scheduleConfidence","broker","accountReference","sourceUrl","status","notes")
     private fun column(key: String) = key.replace(Regex("[A-Z]")) { "_${it.value.lowercase()}" }
     private val dates = setOf("purchaseDate","settlementDate","maturityDate","firstCouponDate")
     fun bonds(owner: String): List<Record> {
         pending.refresh(owner)
+        val forms = applicationForms.documents()
         val publicEvidence = db.queryForList("SELECT id::text,metadata FROM bond_issuance_documents").map { it.text("id") to json.read(it["metadata"].toString())["issuance"].record() }
         return db.queryForList("SELECT p.*,i.metadata AS issuance_metadata,COALESCE(c.legacy_id,c.id::text,p.confirmation_document_id::text) AS confirmation_reference FROM bond_purchases p LEFT JOIN bond_issuance_documents i ON i.id=p.issuance_document_id LEFT JOIN bond_uploaded_documents c ON c.id=p.confirmation_document_id AND c.owner_id=p.owner_id WHERE p.owner_id=? AND p.linked_purchase_id IS NULL ORDER BY p.purchase_date DESC,p.created_at DESC,p.id",owner).map { row ->
             val result = linkedMapOf<String,Any?>("id" to row["id"].toString(),"createdAt" to (row["created_at"] as java.sql.Timestamp).toInstant().toString(),"instrumentId" to row["instrument_id"],"applicationFormDocumentId" to row["application_form_id"]?.toString(),"bidId" to row["client_bid_id"]?.toString(),"bidAmount" to row["bid_amount"],"statementDocumentId" to row["statement_document_id"]?.toString())
@@ -29,7 +30,12 @@ class PortfolioService(private val db: JdbcTemplate, private val json: JsonCodec
                 normalized(issue.text("isin")).removeSuffix("/mn")==normalized(result.text("isin")).removeSuffix("/mn") && result.text("isin").isNotBlank() &&
                     issue.text("settlementDate")==result.text("settlementDate") && issue.text("maturityDate")==result.text("maturityDate")
             }.singleOrNull()?.first
-            pending.decorate(if(row["issuance_document_id"]==null)validation.canonical(result) else result,publicId,row["confirmation_method"],row["confirmation_reference"],row["issuance_metadata"]?.toString()?.let { json.read(it)["issuance"].record() }.orEmpty())
+            val decorated=pending.decorate(if(row["issuance_document_id"]==null)validation.canonical(result) else result,publicId,row["confirmation_method"],row["confirmation_reference"],row["issuance_metadata"]?.toString()?.let { json.read(it)["issuance"].record() }.orEmpty())
+            val published=publicEvidence.singleOrNull { (id,terms) -> id==publicId?.toString() &&
+                terms.text("settlementDate")==decorated.text("settlementDate") && terms.text("maturityDate")==decorated.text("maturityDate") &&
+                terms.number("tenorYears")==decorated.number("tenorYears") }?.second
+            val estimates=forms.mapNotNull { applicationSettlementEstimate(decorated,it,(published?.get("pricePercent") as? Number)?.toString()?.toBigDecimalOrNull()) }
+            if(estimates.size==1)decorated+mapOf("settlementEstimate" to estimates.single()) else decorated
         }
     }
     fun bond(owner: String,id: String) = bonds(owner).firstOrNull { it.text("id")==id }
@@ -147,7 +153,7 @@ object MobileOverview {
             val row=totals.getOrPut(date.take(7)) { mutableMapOf("month" to date.take(7),"confirmed" to BigDecimal.ZERO,"pending" to BigDecimal.ZERO) }
             val k=if(pending) "pending" else "confirmed"; row[k]=row.decimal(k)+amount
         }
-        for(p in bonds) if(p.text("currency")=="RWF" && p.text("status") in listOf("active","sold","matured","submitted")) add(p.text("purchaseDate"),p.decimal("faceValue")*p.decimal("pricePercent")/BigDecimal(100)+p.decimal("accruedInterestPaid")+p.decimal("feesPaid"),p.text("status")=="submitted")
+        for(p in bonds) if(p.text("currency")=="RWF" && p.text("status") in listOf("active","sold","matured","submitted")) add(p.text("purchaseDate"),bondAcquisitionCashCost(p),p.text("status")=="submitted")
         for(p in shares) if(p.text("currency")=="RWF" && p.text("status") in listOf("active","sold")) add(p.text("tradeDate"),p.decimal("netAmountPayable"),false)
         return totals.values.toList()
     }

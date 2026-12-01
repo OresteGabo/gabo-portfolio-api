@@ -30,6 +30,9 @@ class PortfolioController(private val portfolio: PortfolioService,private val do
     fun createShare(@RequestBody body: Record)=mapOf("holding" to portfolio.saveShare(currentAccount().id,body))
     @GetMapping("/mobile-overview") fun overview()=currentAccount().let { MobileOverview.create(portfolio.bonds(it.id),portfolio.shares(it.id)) }
     @GetMapping("/application-forms") fun applicationForms(): Record { currentAccount(); return mapOf("forms" to applicationForms.documents()) }
+    @PostMapping("/application-forms/{id}/refresh") fun refreshApplicationForm(@PathVariable id: String): Record {
+        currentOwner(); return mapOf("form" to applicationForms.refresh(id))
+    }
     @GetMapping("/documents") fun documents()=mapOf("documents" to documents.documents(currentAccount().id))
     @PostMapping("/documents") fun upload(@RequestBody body: Record)=documents.upload(currentAccount().id,body)
     @GetMapping("/documents/{id}") fun download(@PathVariable id: String): ResponseEntity<ByteArray> {
